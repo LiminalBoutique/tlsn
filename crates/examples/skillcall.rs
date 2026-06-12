@@ -1,14 +1,24 @@
-// skill-attest prover/verifier CLI (M2). Two subcommands:
-//   call --body-file F --out-presentation P --out-meta M
-//       POSTs the JSON body in F to the configured LLM endpoint through MPC-TLS
-//       (in-process notary), writes a portable presentation (credential header
-//       value redacted, all else revealed) and a meta JSON {status, response_body,
-//       notarize_ms, presentation_bytes}.
+// skill-attest prover/verifier CLI (M2, +M3 Phase 3a out-of-process notary).
+//   call --body-file F --out-presentation P --out-meta M [--notary HOST:PORT]
+//       POSTs the JSON body in F to the configured LLM endpoint through MPC-TLS,
+//       writes a portable presentation (credential header value redacted, all
+//       else revealed) and a meta JSON {status, response_body, notarize_ms,
+//       presentation_bytes, notary}. Without --notary (or NOTARY_ADDR) the
+//       notary runs in-process (M2 demo posture, deterministic dev key); with
+//       it, the prover connects to a standalone notary process over TCP — the
+//       same seam a Nitro-enclave notary will occupy over vsock (M3 Phase 3b).
+//   notary [--listen ADDR] [--pubkey-file P]
+//       Standalone notary server (default 127.0.0.1:7047). Generates an
+//       ephemeral secp256k1 signing key at startup (never leaves the process —
+//       the same key posture the enclave will have, where NSM attestation binds
+//       the pubkey), prints {listening, notary_pubkey} JSON to stdout, then
+//       serves MPC-TLS notarization sessions serially (one at a time bounds
+//       garbled-circuit memory; the eval harness drives calls serially anyway).
 //   verify --presentation P
 //       Offline-verifies P against Mozilla roots, prints JSON
-//       {server_name, time_unix, sent, recv} to stdout. Exit 1 on failure.
+//       {server_name, time_unix, notary_key, sent, recv} to stdout. Exit 1 on failure.
 // Env: PROBE_STYLE=openrouter|anthropic, PROBE_DOMAIN, PROBE_PATH,
-//      PROBE_API_KEY | OPENROUTER_API_KEY, MAX_SENT, MAX_RECV.
+//      PROBE_API_KEY | OPENROUTER_API_KEY, MAX_SENT, MAX_RECV, NOTARY_ADDR.
 
 use std::{env, future::IntoFuture, time::Instant};
 
@@ -67,23 +77,43 @@ async fn main() -> Result<()> {
             let out_m = arg("--out-meta").expect("--out-meta");
             run_call(body, &out_p, &out_m).await
         }
+        "notary" => {
+            let listen = arg("--listen").unwrap_or_else(|| "127.0.0.1:7047".into());
+            run_notary(&listen, arg("--pubkey-file")).await
+        }
         "verify" => run_verify(&arg("--presentation").expect("--presentation")),
         _ => {
-            eprintln!("usage: skillcall call --body-file F --out-presentation P --out-meta M | skillcall verify --presentation P");
+            eprintln!("usage: skillcall call --body-file F --out-presentation P --out-meta M [--notary HOST:PORT] | skillcall notary [--listen ADDR] [--pubkey-file P] | skillcall verify --presentation P");
             std::process::exit(2);
         }
     }
 }
 
 async fn run_call(body: String, out_presentation: &str, out_meta: &str) -> Result<()> {
-    // 64MB duplex: larger max_sent limits multiply garbled-circuit preprocessing
-    // volume between in-process prover and notary.
-    let (notary_socket, prover_socket) = tokio::io::duplex(1 << 26);
-    let notary_task = tokio::spawn(notary(notary_socket));
+    let notary_addr = arg("--notary").or_else(|| env::var("NOTARY_ADDR").ok());
 
     let t0 = Instant::now();
-    let (attestation, secrets, status, response_body) = prove(prover_socket, body).await?;
-    notary_task.await??;
+    let (attestation, secrets, status, response_body, notary_mode) = match &notary_addr {
+        // Out-of-process notary (M3 Phase 3a): same Session protocol, the duplex
+        // is replaced by a TCP stream to a standalone notary. NODELAY matters:
+        // MPC-TLS is round-trip chatty and Nagle stalls it.
+        Some(addr) => {
+            let socket = tokio::net::TcpStream::connect(addr.as_str()).await?;
+            socket.set_nodelay(true)?;
+            let (attestation, secrets, status, response_body) = prove(socket, body).await?;
+            (attestation, secrets, status, response_body, format!("tcp://{addr}"))
+        }
+        // In-process notary (M2 demo posture). 64MB duplex: larger max_sent
+        // limits multiply garbled-circuit preprocessing volume between
+        // in-process prover and notary.
+        None => {
+            let (notary_socket, prover_socket) = tokio::io::duplex(1 << 26);
+            let notary_task = tokio::spawn(notary_session(notary_socket, dev_signing_key()?));
+            let (attestation, secrets, status, response_body) = prove(prover_socket, body).await?;
+            notary_task.await??;
+            (attestation, secrets, status, response_body, "in-process".to_string())
+        }
+    };
     let notarize_ms = t0.elapsed().as_millis();
 
     let presentation = present(&attestation, &secrets)?;
@@ -95,10 +125,79 @@ async fn run_call(body: String, out_presentation: &str, out_meta: &str) -> Resul
         "response_body": response_body,
         "notarize_ms": notarize_ms,
         "presentation_bytes": presentation_bytes.len(),
+        "notary": notary_mode,
     });
     std::fs::write(out_meta, serde_json::to_string_pretty(&meta)?)?;
     println!("{}", meta);
     Ok(())
+}
+
+/// Deterministic dev key — M2 in-process demo posture only. The out-of-process
+/// notary never uses this; it generates an ephemeral key (see run_notary).
+fn dev_signing_key() -> Result<k256::ecdsa::SigningKey> {
+    Ok(k256::ecdsa::SigningKey::from_bytes(&[1u8; 32].into())?)
+}
+
+/// Ephemeral per-process signing key, seeded from the OS CSPRNG. No new deps:
+/// /dev/urandom is fine on the Linux/macOS hosts this runs on, and matches the
+/// enclave posture (key generated inside the notary boundary, never persisted).
+fn ephemeral_signing_key() -> Result<k256::ecdsa::SigningKey> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    loop {
+        let mut bytes = [0u8; 32];
+        f.read_exact(&mut bytes)?;
+        // from_bytes rejects 0 and >= group order — negligible probability, retry.
+        if let Ok(key) = k256::ecdsa::SigningKey::from_bytes(&bytes.into()) {
+            return Ok(key);
+        }
+    }
+}
+
+/// Standalone notary server (M3 Phase 3a). One ephemeral key per process; the
+/// pubkey is announced on stdout (and optionally written to --pubkey-file) so
+/// the runner can pin it. Sessions are served serially: one MPC session at a
+/// time bounds garbled-circuit memory, and the eval harness is serial anyway.
+async fn run_notary(listen: &str, pubkey_file: Option<String>) -> Result<()> {
+    let signing_key = ephemeral_signing_key()?;
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_sec1_bytes());
+    if let Some(path) = &pubkey_file {
+        std::fs::write(path, &pubkey_hex)?;
+    }
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "listening": listen,
+            "notary_pubkey_alg": "secp256k1",
+            "notary_pubkey": pubkey_hex,
+        })
+    );
+    // Per-session hard timeout: a dead/wedged peer socket can leave the MPC
+    // session blocked forever (mux negotiation on a half-open connection never
+    // errors), and with a serial accept loop that is a one-packet DoS — caught
+    // live by the rude-disconnect test. Timeout drops the session future
+    // (closing the socket) and the loop accepts the next connection.
+    let session_timeout = std::time::Duration::from_secs(
+        env::var("NOTARY_SESSION_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120),
+    );
+    loop {
+        let (socket, peer) = listener.accept().await?;
+        socket.set_nodelay(true)?;
+        match tokio::time::timeout(session_timeout, notary_session(socket, signing_key.clone()))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("notary: session from {peer} failed: {e:#}"),
+            Err(_) => eprintln!(
+                "notary: session from {peer} timed out after {}s — dropped",
+                session_timeout.as_secs()
+            ),
+        }
+    }
 }
 
 async fn prove<S: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>(
@@ -314,8 +413,9 @@ fn run_verify(presentation_path: &str) -> Result<()> {
     Ok(())
 }
 
-async fn notary<S: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>(
+async fn notary_session<S: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>(
     socket: S,
+    signing_key: k256::ecdsa::SigningKey,
 ) -> Result<()> {
     let session = Session::new(socket.compat());
     let (driver, mut handle) = session.split();
@@ -363,8 +463,9 @@ async fn notary<S: AsyncWrite + AsyncRead + Send + Sync + Unpin + 'static>(
     socket.read_to_end(&mut request_bytes).await?;
     let request: AttestationRequest = bincode::deserialize(&request_bytes)?;
 
-    // M2 demo notary: ephemeral dev key. M3 replaces with TEE / t-of-m notaries.
-    let signing_key = k256::ecdsa::SigningKey::from_bytes(&[1u8; 32].into())?;
+    // Key is supplied by the caller: deterministic dev key for the in-process
+    // demo path, ephemeral per-process key for the standalone server. M3 Phase
+    // 3b moves this same keygen inside a Nitro enclave (NSM attests the pubkey).
     let signer = Box::new(Secp256k1Signer::new(&signing_key.to_bytes())?);
     let mut provider = CryptoProvider::default();
     provider.signer.set_signer(signer);

@@ -33,6 +33,7 @@ tokio = { workspace = true, features = [
   "macros",
   "net",
   "io-std",
+  "time",
   "fs",
 ] }
 tokio-util = { workspace = true }
