@@ -51,6 +51,11 @@ where
 
         mux_config.set_keep_alive(true);
         mux_config.set_close_sync(true);
+        // skill-attest patch: >4KB max_sent spawns more parallel MPC contexts
+        // than the 512-stream default allows ("maximum number of streams
+        // reached"). Both endpoints are in-process here, so raise the cap.
+        mux_config.set_max_connection_receive_window(None);
+        mux_config.set_max_num_streams(8192);
 
         let conn = tlsn_mux::Connection::new(io, mux_config);
         let handle = conn.handle().expect("handle should be available");

@@ -8,7 +8,7 @@ version = "0.0.0"
 workspace = true
 
 [dependencies]
-tlsn = { workspace = true }
+tlsn = { workspace = true, features = ["mozilla-certs"] }
 tlsn-formats = { workspace = true }
 tls-server-fixture = { workspace = true }
 tlsn-server-fixture = { workspace = true }
@@ -58,3 +58,11 @@ path = "attestation/present.rs"
 [[example]]
 name = "attestation_verify"
 path = "attestation/verify.rs"
+
+[[example]]
+name = "anthropic"
+path = "anthropic.rs"
+
+[[example]]
+name = "skillcall"
+path = "skillcall.rs"
