@@ -53,9 +53,25 @@ where
         mux_config.set_close_sync(true);
         // skill-attest patch: >4KB max_sent spawns more parallel MPC contexts
         // than the 512-stream default allows ("maximum number of streams
-        // reached"). Both endpoints are in-process here, so raise the cap.
-        mux_config.set_max_connection_receive_window(None);
-        mux_config.set_max_num_streams(8192);
+        // reached"). Defaults preserve the original patch behavior (8192
+        // streams, unbounded window) — safe when both endpoints are local
+        // (in-process duplex / same-host TCP / vsock). Deployments with a RAM
+        // budget (Nitro enclave: window memory is the dominant term) tune via:
+        //   TLSN_MUX_MAX_STREAMS        stream cap (usize)
+        //   TLSN_MUX_RECV_WINDOW_BYTES  finite connection receive window;
+        //                               unset = unbounded. Builder asserts
+        //                               window >= 256KiB * streams.
+        // Window must be set BEFORE the stream cap or the assert fires on the
+        // default 1GiB window.
+        let max_streams: usize = std::env::var("TLSN_MUX_MAX_STREAMS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8192);
+        let recv_window: Option<usize> = std::env::var("TLSN_MUX_RECV_WINDOW_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        mux_config.set_max_connection_receive_window(recv_window);
+        mux_config.set_max_num_streams(max_streams);
 
         let conn = tlsn_mux::Connection::new(io, mux_config);
         let handle = conn.handle().expect("handle should be available");
